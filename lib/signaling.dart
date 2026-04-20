@@ -2,15 +2,44 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
+import 'dart:math' show pow, min;
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:web_socket_channel/status.dart' as ws_status;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'services/network_monitor.dart';
 
 enum CallState { idle, ringing, connecting, inCall }
+enum ContactStatus { online, offline, busy, calling }
 
 class Signaling {
+  static const String _defaultSignalingUrl = 'ws://127.0.0.1:8080/signal';
+  static const String _envSignalingUrl = String.fromEnvironment(
+    'PPHONE_SIGNALING_URL',
+    defaultValue: _defaultSignalingUrl,
+  );
+  static const String _envTurnHost = String.fromEnvironment(
+    'PPHONE_TURN_HOST',
+    defaultValue: '',
+  );
+  static const String _envTurnUsername = String.fromEnvironment(
+    'PPHONE_TURN_USERNAME',
+    defaultValue: '',
+  );
+  static const String _envTurnCredential = String.fromEnvironment(
+    'PPHONE_TURN_CREDENTIAL',
+    defaultValue: '',
+  );
+
+  final NetworkMonitor _networkMonitor = NetworkMonitor();
+  bool _autoReconnectEnabled = true;
+  Timer? _reconnectTimer;
+  int _reconnectAttempts = 0;
+  static const int _maxReconnectAttempts = 10;
+  static const Duration _initialReconnectDelay = Duration(seconds: 1);
+
   // Добавляем флаги для защиты от повторных вызовов
   bool _isCleaningUp = false;
   bool _inCallActive = false;
@@ -18,8 +47,10 @@ class Signaling {
 
   String roomId;
   final String signalingUrl;
+  String? _myFingerprint;
 
-  Signaling({required this.roomId, this.signalingUrl = 'wss://prodg.winex.org/signal'});
+  Signaling({required this.roomId, String? signalingUrl})
+      : signalingUrl = signalingUrl ?? _envSignalingUrl;
 
   RTCPeerConnection? _pc;
   WebSocketChannel? _ws;
@@ -44,36 +75,94 @@ class Signaling {
   VoidCallback? onCallStateChanged;
   VoidCallback? onWsStateChanged;
 
+  Timer? _presenceTimer;
+  final Map<String, ContactStatus> _contactStatuses = {};
+  final StreamController<Map<String, ContactStatus>> _onContactStatusChanged =
+    StreamController<Map<String, ContactStatus>>.broadcast();
+
   bool get isConnected => _wsConnected;
   bool get isInCall => callState == CallState.inCall;
+
+  NetworkMonitor get networkMonitor => _networkMonitor;
+  bool get autoReconnectEnabled => _autoReconnectEnabled;
+  Timer? get reconnectTimer => _reconnectTimer;
+
+  Stream<Map<String, ContactStatus>> get onContactStatusChanged => _onContactStatusChanged.stream;
+
+  Duration calculateReconnectDelay() => _calculateReconnectDelay();
 
   // Добавляем отладочную печать
   void _debugPrint(String message) {
     print('[Signaling ${DateTime.now()}] $message');
   }
 
-  Future<void> init({bool video = false, bool audio = true}) async {
+  bool _canTransition(CallState from, CallState to) {
+    if (from == to) return true;
+    switch (from) {
+      case CallState.idle:
+        return to == CallState.ringing || to == CallState.connecting;
+      case CallState.ringing:
+        return to == CallState.connecting || to == CallState.idle;
+      case CallState.connecting:
+        return to == CallState.inCall || to == CallState.idle;
+      case CallState.inCall:
+        return to == CallState.idle;
+    }
+  }
+
+  bool _setCallState(CallState next, {required String reason}) {
+    final prev = callState;
+    if (!_canTransition(prev, next)) {
+      _debugPrint('State transition blocked: $prev -> $next ($reason)');
+      return false;
+    }
+
+    if (prev != next) {
+      callState = next;
+      _debugPrint('State changed: $prev -> $next ($reason)');
+      onCallStateChanged?.call();
+    } else {
+      _debugPrint('State unchanged: $prev ($reason)');
+    }
+    return true;
+  }
+
+  Future<void> init({bool video = false, bool audio = true, String? myFingerprint}) async {
+    _myFingerprint = myFingerprint;
     if (_pc != null) return;
 
-    final config = {
-      'iceServers': [
-        {'urls': ['stun:stun.l.google.com:19302']},
-        {
-          'urls': [
-            'turn:prodg.winex.org:3478?transport=udp',
-            'turn:prodg.winex.org:3478?transport=tcp'
-          ],
-          'username': 'pphone',
-          'credential': 'pphone_secret',
-        },
-        {
-          'urls': ['turns:prodg.winex.org:5349?transport=tcp'],
-          'username': 'pphone',
-          'credential': 'pphone_secret',
-        },
-      ],
-    };
+    // Инициализируем мониторинг сети ПЕРВЫМ ДЕЛОМ
+    await _networkMonitor.init();
+    _networkMonitor.onStatusChanged.listen(_handleNetworkChange);
 
+    final iceServers = <Map<String, dynamic>>[
+      {'urls': ['stun:stun.l.google.com:19302']},
+    ];
+
+    final hasTurnConfig = _envTurnHost.isNotEmpty &&
+        _envTurnUsername.isNotEmpty &&
+        _envTurnCredential.isNotEmpty;
+    if (hasTurnConfig) {
+      iceServers.add({
+        'urls': [
+          'turn:${_envTurnHost}:3478?transport=udp',
+          'turn:${_envTurnHost}:3478?transport=tcp',
+        ],
+        'username': _envTurnUsername,
+        'credential': _envTurnCredential,
+      });
+      iceServers.add({
+        'urls': ['turns:${_envTurnHost}:5349?transport=tcp'],
+        'username': _envTurnUsername,
+        'credential': _envTurnCredential,
+      });
+    } else {
+      _debugPrint(
+        'TURN is not configured (set PPHONE_TURN_* via --dart-define).',
+      );
+    }
+
+    final config = {'iceServers': iceServers};
     _pc = await createPeerConnection(config);
 
     // Получаем медиа потоки
@@ -129,12 +218,111 @@ class Signaling {
     };
   }
 
+  void _startPresenceUpdates() {
+    _presenceTimer?.cancel();
+    _presenceTimer = Timer.periodic(Duration(seconds: 30), (timer) {
+      if (_myFingerprint != null) {
+        final status = callState == CallState.idle ? ContactStatus.online : ContactStatus.busy;
+        _sendPresence(status);
+      }
+    });
+  }
+
+  // Метод для обновления статуса контакта
+  void _updateContactStatus(String fingerprint, ContactStatus status) {
+    _contactStatuses[fingerprint] = status;
+    _onContactStatusChanged.add(Map.from(_contactStatuses));
+  }
+
   // helper: если _pc был закрыт — повторно инициализируем
   Future<void> _ensurePcInitialized({bool audio = true, bool video = false}) async {
     if (_pc == null) {
       _debugPrint('PC is null, re-initializing');
       await init(video: video, audio: audio);
     }
+  }
+
+  // Обработчик изменения состояния сети
+  void _handleNetworkChange(ConnectivityResult status) {
+    _debugPrint('Network changed: $status');
+
+    if (status != ConnectivityResult.none) {
+      // Сеть восстановилась - пытаемся переподключиться
+      _scheduleReconnect();
+    } else {
+      // Сеть пропала - останавливаем попытки переподключения
+      _cancelReconnect();
+    }
+  }
+
+  // Планирование переподключения с экспоненциальной задержкой
+  void _scheduleReconnect() {
+    if (!_autoReconnectEnabled || _reconnectTimer != null || !_networkMonitor.isConnected) {
+      return;
+    }
+
+    final delay = _calculateReconnectDelay();
+    _debugPrint('Scheduling reconnect in ${delay.inSeconds} seconds (attempt $_reconnectAttempts)');
+
+    _reconnectTimer = Timer(delay, () async {
+      try {
+        if (_wsConnected) {
+          _debugPrint('Already connected, skipping reconnect');
+          _resetReconnectAttempts();
+          return;
+        }
+
+        _debugPrint('Attempting auto-reconnect...');
+        await connect(forceReconnect: true);
+        _resetReconnectAttempts();
+
+      } catch (e) {
+        _debugPrint('Auto-reconnect failed: $e');
+        _reconnectAttempts++;
+
+        if (_reconnectAttempts < _maxReconnectAttempts) {
+          _scheduleReconnect();
+        } else {
+          _debugPrint('Max reconnect attempts reached');
+          _resetReconnectAttempts();
+        }
+      }
+    });
+  }
+
+  Duration _calculateReconnectDelay() {
+    if (_reconnectAttempts == 0) return _initialReconnectDelay;
+
+    // Экспоненциальная задержка: 1, 2, 4, 8, 16, 32, ... секунд
+    final seconds = pow(2, _reconnectAttempts).toInt();
+    return Duration(seconds: min(seconds, 60)); // Максимум 60 секунд
+  }
+
+  void _cancelReconnect() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+  }
+
+  void _resetReconnectAttempts() {
+    _reconnectAttempts = 0;
+    _cancelReconnect();
+  }
+
+  void _updateStatusBasedOnCallState() {
+    if (_myFingerprint == null) return;
+
+    ContactStatus status;
+    switch (callState) {
+      case CallState.inCall:
+      case CallState.ringing:
+      case CallState.connecting:
+        status = ContactStatus.busy;
+        break;
+      default:
+        status = ContactStatus.online;
+    }
+
+    _sendPresence(status);
   }
 
   // Добавляем сбор статистики
@@ -172,6 +360,7 @@ class Signaling {
   }
 
   Future<void> connect({bool forceReconnect = false}) async {
+    _resetReconnectAttempts(); // Сбрасываем при ручном подключении
     _debugPrint('Connecting to room: $roomId, force: $forceReconnect');
     // Если нужно переподключиться или комната изменилась
     if (_ws != null && (_wsRoom != roomId || forceReconnect)) {
@@ -240,37 +429,81 @@ class Signaling {
         case 'pong':
           _missedPongs = 0;
           break;
-
+        case 'presence':
+          _handlePresence(data);
+          break;
         case 'offer':
           _handleIncomingOffer(data);
           break;
-
         case 'answer':
           _handleAnswer(data);
           break;
-
         case 'candidate':
           _handleIceCandidate(data);
           break;
-
         case 'hangup':
         case 'bye':
           _debugPrint('Received hangup from peer');
           _handleHangup(); // Выносим в отдельный метод
           break;
-
         case 'reject':
           // При получении reject от другой стороны
           _debugPrint('Call was rejected by peer');
           _cleanupCall();
           break;
-
         default:
           _debugPrint('Unhandled message type: $type');
       }
     } catch (e) {
       _debugPrint('Error handling message: $e');
     }
+  }
+
+  // Обработчик presence-сообщений
+  void _handlePresence(Map<String, dynamic> data) {
+    final String fp = data['fp'];
+    final String status = data['status'];
+
+    ContactStatus contactStatus;
+    switch (status) {
+      case 'online':
+        contactStatus = ContactStatus.online;
+        break;
+      case 'busy':
+        contactStatus = ContactStatus.busy;
+        break;
+      case 'calling':
+        contactStatus = ContactStatus.calling;
+        break;
+      default:
+        contactStatus = ContactStatus.offline;
+    }
+
+    _updateContactStatus(fp, contactStatus);
+  }
+
+  // Метод для отправки своего статуса
+  void _sendPresence(ContactStatus status) {
+    String statusStr;
+    switch (status) {
+      case ContactStatus.online:
+        statusStr = 'online';
+        break;
+      case ContactStatus.busy:
+        statusStr = 'busy';
+        break;
+      case ContactStatus.calling:
+        statusStr = 'calling';
+        break;
+      default:
+        statusStr = 'offline';
+    }
+
+    _send({
+      'type': 'presence',
+      'fp': _myFingerprint, // Нужно будет добавить это поле
+      'status': statusStr,
+    });
   }
 
   // Выносим обработку hangup в отдельный метод
@@ -281,16 +514,14 @@ class Signaling {
 
   void _handleIncomingOffer(Map<String, dynamic> data) {
     _pendingOffer = RTCSessionDescription(data['sdp'], 'offer');
-    callState = CallState.ringing;
-    onCallStateChanged?.call();
+    _setCallState(CallState.ringing, reason: 'incoming offer');
   }
 
   void _handleAnswer(Map<String, dynamic> data) async {
     try {
       final answer = RTCSessionDescription(data['sdp'], 'answer');
       await _pc!.setRemoteDescription(answer);
-      callState = CallState.inCall;
-      onCallStateChanged?.call();
+      _setCallState(CallState.inCall, reason: 'received remote answer');
     } catch (e) {
       _debugPrint('Error setting remote answer: $e');
     }
@@ -311,18 +542,25 @@ class Signaling {
 
   Future<void> makeCall() async {
     try {
+      // Проверяем статус контакта перед звонком
+      final targetStatus = _contactStatuses[_targetFingerprint];
+      if (targetStatus == ContactStatus.busy || targetStatus == ContactStatus.calling) {
+        _debugPrint('Target is busy, cannot call');
+        onCallStateChanged?.call(); // Уведомляем UI
+        return;
+      }
+
       // Если _pc был закрыт ранее — повторно инициализируем
       await _ensurePcInitialized();
 
-      callState = CallState.connecting;
-      onCallStateChanged?.call();
+      _setCallState(CallState.connecting, reason: 'start outgoing call');
+      _sendPresence(ContactStatus.calling); // Отправляем свой статус
 
       final offer = await _pc!.createOffer();
       await _pc!.setLocalDescription(offer);
       _send({'type': 'offer', 'sdp': offer.sdp});
 
-      callState = CallState.inCall;
-      onCallStateChanged?.call();
+      _setCallState(CallState.inCall, reason: 'local offer sent');
       _startStatsDump();
 
     } catch (e) {
@@ -337,8 +575,7 @@ class Signaling {
     try {
       await _ensurePcInitialized();
 
-      callState = CallState.connecting;
-      onCallStateChanged?.call();
+      _setCallState(CallState.connecting, reason: 'accept incoming call');
 
       await _pc!.setRemoteDescription(_pendingOffer!);
       final answer = await _pc!.createAnswer();
@@ -346,8 +583,7 @@ class Signaling {
 
       _send({'type': 'answer', 'sdp': answer.sdp});
 
-      callState = CallState.inCall;
-      onCallStateChanged?.call();
+      _setCallState(CallState.inCall, reason: 'local answer sent');
 
       _startStatsDump();
 
@@ -493,12 +729,16 @@ class Signaling {
       _statsTimer = null;
 
       // 8) Обновляем состояние
-      callState = CallState.idle;
-      onCallStateChanged?.call();
+      _setCallState(CallState.idle, reason: 'cleanup completed');
 
     } finally {
       _isCleaningUp = false;
       _debugPrint('[CLEANUP] end');
+    }
+
+    // Восстанавливаем статус после очистки
+    if (_myFingerprint != null) {
+      _sendPresence(ContactStatus.online);
     }
   }
 
@@ -549,6 +789,8 @@ class Signaling {
   }
 
   Future<void> dispose() async {
+    _cancelReconnect();
+    await _networkMonitor.dispose();
     await close();
     await _localStream?.dispose();
     await _remoteStream?.dispose();
@@ -556,15 +798,25 @@ class Signaling {
     _pc = null;
     _localStream = null;
     _remoteStream = null;
+    _presenceTimer?.cancel();
   }
+
+  void setAutoReconnect(bool enabled) {
+    _autoReconnectEnabled = enabled;
+    if (!enabled) {
+      _cancelReconnect();
+    } else if (!_wsConnected && _networkMonitor.isConnected) {
+      _scheduleReconnect();
+    }
+  }
+
 
   Future<void> setRemoteAnswer(String sdp) async {
     try {
       await _ensurePcInitialized();
       final answer = RTCSessionDescription(sdp, 'answer');
       await _pc!.setRemoteDescription(answer);
-      callState = CallState.inCall;
-      onCallStateChanged?.call();
+      _setCallState(CallState.inCall, reason: 'set remote answer');
     } catch (e) {
       _debugPrint('Error setting remote answer: $e');
       rethrow;
@@ -588,8 +840,7 @@ class Signaling {
       // Отправляем answer через WebSocket
       _send({'type': 'answer', 'sdp': answer.sdp});
 
-      callState = CallState.inCall;
-      onCallStateChanged?.call();
+      _setCallState(CallState.inCall, reason: 'accept offer and send answer');
       _startStatsDump();
 
       _debugPrint('Answer created and sent successfully');

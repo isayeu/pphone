@@ -1,48 +1,54 @@
 import 'package:audioplayers/audioplayers.dart';
 
-/// Singleton service to play/stop ringtone and ringback from assets.
-/// Usage:
-///   await RingtoneService.instance.init();
-///   RingtoneService.instance.playRingtone();
-///   RingtoneService.instance.stop();
 class RingtoneService {
   RingtoneService._internal();
   static final RingtoneService instance = RingtoneService._internal();
 
-  final AudioPlayer _player = AudioPlayer();
+  final AudioPlayer _ringtonePlayer = AudioPlayer();
+  final AudioPlayer _ringbackPlayer = AudioPlayer();
+  bool _isInitialized = false;
 
-  /// call once at app start or before first play
   Future<void> init() async {
-    // loop the ringtone until stopped
-    await _player.setReleaseMode(ReleaseMode.loop);
+    if (_isInitialized) return;
+
+    await _ringtonePlayer.setReleaseMode(ReleaseMode.loop);
+    await _ringbackPlayer.setReleaseMode(ReleaseMode.loop);
+    _isInitialized = true;
   }
 
-  /// Play ringtone from assets. assetPath — relative to assets/ (e.g. 'sounds/ringtone.mp3')
   Future<void> playRingtone({String assetPath = 'sounds/ringtone.mp3', double volume = 1.0}) async {
     try {
-      await _player.setVolume(volume);
-      // AssetSource expects path relative to assets declared in pubspec
-      await _player.play(AssetSource(assetPath));
+      await stop(); // Останавливаем предыдущее воспроизведение
+      await _ringtonePlayer.setVolume(volume);
+      await _ringtonePlayer.play(AssetSource(assetPath));
     } catch (e) {
-      // Replace with project logger if available
-      // ignore: avoid_print
       print('RingtoneService.playRingtone error: $e');
     }
   }
 
-  /// Stop playback (call on accept/reject/cancel)
+  Future<void> playRingback() async {
+    try {
+      await stop();
+      await _ringbackPlayer.setVolume(1.0);
+      await _ringbackPlayer.play(AssetSource('sounds/ringback.mp3'));
+    } catch (e) {
+      print('RingtoneService.playRingback error: $e');
+    }
+  }
+
   Future<void> stop() async {
     try {
-      await _player.stop();
+      await _ringtonePlayer.stop();
+      await _ringbackPlayer.stop();
     } catch (e) {
-      // ignore: avoid_print
       print('RingtoneService.stop error: $e');
     }
   }
 
   Future<void> dispose() async {
     try {
-      await _player.dispose();
+      await _ringtonePlayer.dispose();
+      await _ringbackPlayer.dispose();
     } catch (_) {}
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show pow, min;
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -7,6 +8,8 @@ import 'identity_store.dart';
 import 'onboarding.dart';
 import 'signaling.dart';
 import 'utils.dart';
+import 'services/ringtone_service.dart';
+import 'services/network_monitor.dart';
 
 final navigatorKey = GlobalKey<NavigatorState>();
 
@@ -24,6 +27,8 @@ class _PPhoneAppState extends State<PPhoneApp> {
   late final IdentityStore identity;
   late final AddressBook book;
   late final Signaling signaling;
+
+  final RingtoneService _ringtoneService = RingtoneService.instance;
 
   int _tab = 0;
   String _pcStatus = 'Idle';
@@ -43,8 +48,23 @@ class _PPhoneAppState extends State<PPhoneApp> {
     book = AddressBook();
     signaling = Signaling(roomId: 'default_room');
 
+    // Инициализируем сервис звуков
+    _ringtoneService.init();
+
     _setupSignalingCallbacks();
     _bootstrap();
+    _setupNetworkMonitoring();
+  }
+
+  void _setupNetworkMonitoring() {
+    // Мониторинг состояния сети для UI
+    signaling.networkMonitor.onStatusChanged.listen((status) {
+      if (mounted) {
+        setState(() {
+          // Обновляем UI при изменении состояния сети
+        });
+      }
+    });
   }
 
   void _setupSignalingCallbacks() {
@@ -55,15 +75,17 @@ class _PPhoneAppState extends State<PPhoneApp> {
     signaling.onCallStateChanged = () {
       if (mounted) setState(() => _inCall = signaling.isInCall);
 
-      // Обрабатываем завершение вызова
-      if (signaling.callState == CallState.idle && _inCall) {
+      if (signaling.callState == CallState.ringing) {
+        _ringtoneService.playRingtone();
+        _showIncomingCallDialog();
+      } else if (signaling.callState == CallState.connecting && _activeTargetFp != null) {
+        _ringtoneService.playRingtone(assetPath: 'sounds/ringback.mp3');
+      } else if (signaling.callState == CallState.inCall) {
+        _ringtoneService.stop();
+      } else if (signaling.callState == CallState.idle) {
+        _ringtoneService.stop();
         _inCall = false;
         _pcStatus = 'Вызов завершен';
-      }
-
-      // ДОБАВЛЕНО: показываем уведомление о входящем звонке
-      if (signaling.callState == CallState.ringing) {
-        _showIncomingCallDialog();
       }
     };
 
@@ -87,7 +109,7 @@ class _PPhoneAppState extends State<PPhoneApp> {
       signaling.roomId = personalRoom(identity.fingerprint);
 
       // ТОЛЬКО WebRTC и WebSocket
-      await signaling.init(audio: true, video: false);
+      await signaling.init(audio: true, video: false, myFingerprint: identity.fingerprint);
       await signaling.connect();
 
       if (mounted) setState(() => _ready = true);
@@ -163,42 +185,73 @@ class _PPhoneAppState extends State<PPhoneApp> {
           NavigationDestination(icon: Icon(Icons.phone), label: 'Calls'),
         ],
       ),
-      floatingActionButton: _inCall ? _buildCallControls() : null,
+      // ИСПРАВЛЕНО: используем _buildFloatingActionButton вместо _buildCallControls
+      floatingActionButton: _buildFloatingActionButton(),
     );
   }
 
   // ДОБАВЛЕНО: универсальная кнопка для разных состояний вызова
   Widget _buildFloatingActionButton() {
     if (signaling.callState == CallState.ringing) {
-      // Показываем кнопки принятия/отклонения при входящем звонке
-      return Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          FloatingActionButton(
-            onPressed: () {
-              signaling.rejectCall();
-              setState(() {});
-            },
-            backgroundColor: Colors.red,
-            child: const Icon(Icons.call_end),
-          ),
-          const SizedBox(width: 20),
-          FloatingActionButton(
-            onPressed: () {
-              signaling.acceptCall();
-              setState(() {});
-            },
-            backgroundColor: Colors.green,
-            child: const Icon(Icons.call),
-          ),
-        ],
-      );
+      return _buildIncomingCallButtons();
     } else if (_inCall) {
-      // Кнопки управления активным звонком
       return _buildCallControls();
     }
-
     return const SizedBox.shrink();
+  }
+
+  Widget _buildIncomingCallButtons() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        FloatingActionButton(
+          onPressed: () async {
+            _ringtoneService.stop();
+            signaling.rejectCall();
+            setState(() {});
+          },
+          backgroundColor: Colors.red,
+          child: const Icon(Icons.call_end),
+        ),
+        const SizedBox(width: 20),
+        FloatingActionButton(
+          onPressed: () {
+            _ringtoneService.stop();
+            signaling.acceptCall();
+            setState(() {});
+          },
+          backgroundColor: Colors.green,
+          child: const Icon(Icons.call),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCallControls() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        FloatingActionButton.small(
+          onPressed: signaling.toggleSpeaker,
+          child: Icon(signaling.speakerOn ? Icons.volume_up : Icons.volume_off),
+        ),
+        const SizedBox(width: 20),
+        FloatingActionButton(
+          onPressed: () async {
+            // Показываем индикатор загрузки
+            if (mounted) {
+              setState(() {
+                _pcStatus = 'Завершение...';
+              });
+            }
+
+            await _cleanupCall();
+          },
+          backgroundColor: Colors.red,
+          child: const Icon(Icons.call_end),
+        ),
+      ],
+    );
   }
 
   List<Widget> _buildAppBarActions() {
@@ -224,6 +277,16 @@ class _PPhoneAppState extends State<PPhoneApp> {
     }
 
     return [
+      // Индикатор сети
+      IconButton(
+        icon: Icon(
+          signaling.networkMonitor.isConnected ? Icons.network_wifi : Icons.signal_wifi_off,
+          color: signaling.networkMonitor.isConnected ? Colors.green : Colors.red,
+          size: 20,
+        ),
+        onPressed: _showNetworkInfo,
+      ),
+
       IconButton(
         icon: Icon(
           signaling.isConnected ? Icons.wifi : Icons.wifi_off,
@@ -255,6 +318,30 @@ class _PPhoneAppState extends State<PPhoneApp> {
         ),
       ),
     ];
+  }
+
+  void _showNetworkInfo() {
+    showDialog(
+      context: navigatorKey.currentContext!,
+      builder: (context) => AlertDialog(
+        title: const Text('Network Status'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('Connection: ${signaling.networkMonitor.currentStatus}'),
+            Text('Auto-reconnect: ${signaling.autoReconnectEnabled ? "Enabled" : "Disabled"}'),
+            if (signaling.reconnectTimer != null)
+              Text('Reconnecting in ${signaling.calculateReconnectDelay().inSeconds} seconds'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showIncomingCallDialog() {
@@ -334,18 +421,18 @@ class _PPhoneAppState extends State<PPhoneApp> {
         _callStartTime = DateTime.now();
       });
 
+      // Начинаем проигрывать рингбэк
+      _ringtoneService.playRingback();
+
       // Комната получателя = его персональная комната
       final targetRoom = personalRoom(fp);
       signaling.roomId = targetRoom;
       await signaling.connect(forceReconnect: true);
 
-      // Даем время на установление соединения
-      await Future.delayed(Duration(milliseconds: 1000));
-
       // Инициируем вызов
-      print('Making call to $fp in room: $targetRoom');
       signaling.makeCall();
     } catch (e) {
+      _ringtoneService.stop();
       print('Error starting call: $e');
       setState(() => _inCall = false);
     }
@@ -353,6 +440,12 @@ class _PPhoneAppState extends State<PPhoneApp> {
 
   Future<void> _cleanupCall() async {
     _debugPrint('UI cleanup started');
+
+    // Останавливаем все звуки
+    _ringtoneService.stop();
+
+    // Включаем авто-переподключение после завершения вызова
+    signaling.setAutoReconnect(true);
 
     if (mounted) {
       setState(() {
@@ -395,33 +488,6 @@ class _PPhoneAppState extends State<PPhoneApp> {
   // Добавляем отладочную печать
   void _debugPrint(String message) {
     print('[Main ${DateTime.now()}] $message');
-  }
-
-  Widget _buildCallControls() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        FloatingActionButton.small(
-          onPressed: signaling.toggleSpeaker,
-          child: Icon(signaling.speakerOn ? Icons.volume_up : Icons.volume_off),
-        ),
-        const SizedBox(width: 20),
-        FloatingActionButton(
-          onPressed: () async {
-            // Показываем индикатор загрузки
-            if (mounted) {
-              setState(() {
-                _pcStatus = 'Завершение...';
-              });
-            }
-
-            await _cleanupCall();
-          },
-          backgroundColor: Colors.red,
-          child: const Icon(Icons.call_end),
-        ),
-      ],
-    );
   }
 }
 
@@ -513,9 +579,7 @@ class _ContactsPageState extends State<ContactsPage> {
     );
   }
 }
-
-// CallsPage остаётся без изменений (внизу файла)
-class CallsPage extends StatelessWidget {
+class CallsPage extends StatefulWidget {
   final IdentityStore identity;
   final AddressBook book;
   final Signaling signaling;
@@ -530,8 +594,27 @@ class CallsPage extends StatelessWidget {
   });
 
   @override
+  State<CallsPage> createState() => _CallsPageState();
+}
+
+class _CallsPageState extends State<CallsPage> {
+  Map<String, ContactStatus> contactStatuses = {};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.signaling.onContactStatusChanged.listen((statuses) {
+      if (mounted) {
+        setState(() {
+          contactStatuses = statuses;
+        });
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final contacts = book.all;
+    final contacts = widget.book.all;
 
     return Column(
       children: [
@@ -545,13 +628,27 @@ class CallsPage extends StatelessWidget {
             itemCount: contacts.length,
             itemBuilder: (_, i) {
               final contact = contacts[i];
+              final status = contactStatuses[contact.fingerprint] ?? ContactStatus.offline;
+              final canCall = status == ContactStatus.online;
 
               return ListTile(
-                leading: const Icon(Icons.person),
+                leading: _buildStatusIcon(status),
                 title: Text(contact.name),
-                subtitle: Text(contact.fingerprint),
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(contact.fingerprint),
+                    Text(
+                      _getStatusText(status),
+                      style: TextStyle(
+                        color: _getStatusColor(status),
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
                 trailing: FilledButton(
-                  onPressed: () => onCallStart(contact.fingerprint),
+                  onPressed: canCall ? () => widget.onCallStart(contact.fingerprint) : null,
                   child: const Text('Call'),
                 ),
               );
@@ -560,5 +657,56 @@ class CallsPage extends StatelessWidget {
         ),
       ],
     );
+  }
+
+  Widget _buildStatusIcon(ContactStatus status) {
+    IconData icon;
+    Color color;
+
+    switch (status) {
+      case ContactStatus.online:
+        icon = Icons.circle;
+        color = Colors.green;
+        break;
+      case ContactStatus.busy:
+        icon = Icons.do_not_disturb;
+        color = Colors.orange;
+        break;
+      case ContactStatus.calling:
+        icon = Icons.phone;
+        color = Colors.red;
+        break;
+      default:
+        icon = Icons.circle_outlined;
+        color = Colors.grey;
+    }
+
+    return Icon(icon, color: color, size: 16);
+  }
+
+  String _getStatusText(ContactStatus status) {
+    switch (status) {
+      case ContactStatus.online:
+        return 'Online';
+      case ContactStatus.busy:
+        return 'Busy';
+      case ContactStatus.calling:
+        return 'In call';
+      default:
+        return 'Offline';
+    }
+  }
+
+  Color _getStatusColor(ContactStatus status) {
+    switch (status) {
+      case ContactStatus.online:
+        return Colors.green;
+      case ContactStatus.busy:
+        return Colors.orange;
+      case ContactStatus.calling:
+        return Colors.red;
+      default:
+        return Colors.grey;
+    }
   }
 }
